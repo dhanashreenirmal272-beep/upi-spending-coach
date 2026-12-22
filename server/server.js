@@ -12,6 +12,7 @@ if (!process.env.JWT_SECRET) {
 const app = express();
 app.use(express.json());
 
+const PORT = process.env.PORT || 3000;
 const CATEGORIES = ["Food", "Travel", "Recharge", "Shopping", "Subscriptions", "Other"];
 
 const User = mongoose.model("User", new mongoose.Schema({
@@ -111,5 +112,5 @@ app.delete("/expenses/:id", needLogin, async (req, res) => {
 });
 
 mongoose.connect(process.env.MONGO_URL)
-  .then(() => app.listen(3000, () => console.log("Server running on http://localhost:3000")))
+  .then(() => app.listen(PORT, () => console.log("Server running on port " + PORT)))
   .catch(err => console.log("Database error:", err.message));
