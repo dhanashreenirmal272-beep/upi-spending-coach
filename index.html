@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UPI Spending Coach</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; background: #eef3f1; color: #14302a; margin: 0; }
+  main { max-width: 640px; margin: auto; padding: 16px; }
+  section { background: #fff; border: 1px solid #cfded8; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  h2 { font-size: 17px; margin: 0 0 8px; }
+  input, select, button { font: inherit; padding: 9px; border-radius: 6px; border: 1px solid #b8cbc4; background: #fff; color: inherit; max-width: 100%; }
+  button { background: #0f6b55; border-color: #0f6b55; color: #fff; cursor: pointer; }
+  .wide { width: 100%; margin-bottom: 8px; }
+  .quiet { background: #fff; color: #0f6b55; }
+  .hidden { display: none; }
+  #coach { background: #14302a; color: #fff; }
+  #left { font-size: 34px; font-weight: 700; }
+  #loginMsg { color: #b42318; min-height: 1.2em; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #e3ece9; }
+  li span { flex: 1 1 180px; overflow-wrap: anywhere; }
+  li select, li button { padding: 4px 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>UPI Spending Coach</h1>
+
+  <section id="loginBox">
+    <h2>Log in or create an account</h2>
+    <input id="email" type="email" placeholder="Email" class="wide">
+    <input id="password" type="password" placeholder="Password (8+ characters)" class="wide">
+    <button id="login" class="wide">Log in</button>
+    <button id="signup" class="wide quiet">Create account</button>
+    <p id="loginMsg"></p>
+  </section>
+
+  <div id="app" class="hidden">
+    <p>Logged in as <b id="who"></b> <button id="logout" class="quiet">Log out</button></p>
+
+    <section id="coach">
+      <div>Left this month</div>
+      <div id="left">Set a budget</div>
+      <p id="advice"></p>
+      <input id="budget" type="number" min="0" placeholder="Monthly budget (₹)" class="wide">
+    </section>
+
+    <section>
+      <h2>Add a payment</h2>
+      <input id="name" placeholder="Paid to" class="wide">
+      <input id="amount" type="number" min="1" placeholder="Amount (₹)" class="wide">
+      <input id="date" type="date" class="wide">
+      <select id="category" class="wide"></select>
+      <button id="add" class="wide">Add payment</button>
+      <p>Or upload a CSV with name, amount and date columns:</p>
+      <input id="file" type="file" accept=".csv">
+    </section>
+
+    <section>
+      <h2>Where it went this month</h2>
+      <canvas id="chart"></canvas>
+      <ul id="totals"></ul>
+    </section>
+
+    <section>
+      <h2>Repeat payments</h2>
+      <ul id="repeats"></ul>
+    </section>
+
+    <section>
+      <h2>Transactions</h2>
+      <input id="search" placeholder="Search by name or category" class="wide">
+      <ul id="list"></ul>
+      <p>
+        <button id="export" class="quiet">Download CSV</button>
+        <button id="clear" class="quiet">Clear all</button>
+      </p>
+    </section>
+  </div>
+</main>
+
+<script>
+const CATEGORIES = ["Food", "Travel", "Recharge", "Shopping", "Subscriptions", "Other"];
+const COLORS = ["#e8912d", "#2f6fdd", "#12936f", "#c2437a", "#7b57c9", "#7d8c87"];
+const KEYWORDS = {
+  Food: ["canteen", "swiggy", "zomato", "cafe", "hotel", "mess", "tea"],
+  Travel: ["uber", "ola", "rapido", "metro", "bus", "irctc", "petrol"],
+  Recharge: ["recharge", "jio", "airtel", "vi "],
+  Shopping: ["amazon", "flipkart", "myntra", "store", "shop"],
+  Subscriptions: ["netflix", "spotify", "prime", "hotstar", "youtube"]
+};
+
+const $ = id => document.getElementById(id);
+let token = localStorage.getItem("token");
+let email = localStorage.getItem("email");
+let expenses = [];
+let learned = {};
+let chart;
+
+// ---------- talking to the server ----------
+async function api(url, method = "GET", body) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(url, { method, headers, body: body && JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && token) logout();
+  if (!res.ok) throw new Error(data.error || "Server said " + res.status);
+  return data;
+}
+
+async function refresh() {
+  expenses = await api("/expenses");
+  show();
+}
+
+async function change(task) {
+  try {
+    await task();
+  } catch (err) {
+    alert("Could not save: " + err.message);
+  }
+  if (token) {
+    try { await refresh(); } catch (err) { $("advice").textContent = "Cannot reach the server."; }
+  }
+}
+
+// ---------- login ----------
+function startApp() {
+  $("loginBox").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("who").textContent = email;
+  learned = JSON.parse(localStorage.getItem("learned:" + email)) || {};
+  $("budget").value = localStorage.getItem("budget:" + email) || "";
+  refresh().catch(() => $("advice").textContent = "Cannot reach the server. Open this app at localhost:3000.");
+}
+
+function logout() {
+  token = email = null;
+  localStorage.removeItem("token");
+  localStorage.removeItem("email");
+  expenses = [];
+  $("app").classList.add("hidden");
+  $("loginBox").classList.remove("hidden");
+  $("password").value = "";
+}
+
+async function enter(path) {
+  $("loginMsg").textContent = "";
+  try {
+    const typed = $("email").value.trim().toLowerCase();
+    const data = await api(path, "POST", { email: typed, password: $("password").value });
+    token = data.token;
+    email = typed;
+    localStorage.setItem("token", token);
+    localStorage.setItem("email", email);
+    $("password").value = "";
+    startApp();
+  } catch (err) {
+    $("loginMsg").textContent = err.message;
+  }
+}
+
+$("login").onclick = () => enter("/login");
+$("signup").onclick = () => enter("/signup");
+$("logout").onclick = logout;
+
+// ---------- helpers ----------
+function today() {
+  const d = new Date();
+  return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+function findCategory(name) {
+  const text = name.toLowerCase();
+  if (learned[text]) return learned[text];
+  const found = Object.keys(KEYWORDS).find(c => KEYWORDS[c].some(word => text.includes(word)));
+  return found || "Other";
+}
+
+function addRow(list, text, ...controls) {
+  const li = document.createElement("li");
+  const span = document.createElement("span");
+  span.textContent = text;
+  li.append(span, ...controls);
+  $(list).appendChild(li);
+}
+
+// ---------- screens ----------
+function show() {
+  const now = today();
+  const month = expenses.filter(e => e.date.slice(0, 7) === now.slice(0, 7) && e.date <= now);
+  const spent = month.reduce((sum, e) => sum + e.amount, 0);
+  showCoach(spent);
+
+  const totals = CATEGORIES.map(c => month.filter(e => e.category === c).reduce((s, e) => s + e.amount, 0));
+  $("totals").innerHTML = "";
+  CATEGORIES.forEach((c, i) => { if (totals[i]) addRow("totals", c + ": ₹" + totals[i].toFixed(0)); });
+  if (!spent) addRow("totals", "No payments this month yet. Add one or upload a CSV.");
+
+  if (window.Chart) {
+    if (chart) chart.destroy();
+    chart = new Chart($("chart"), {
+      type: "doughnut",
+      data: { labels: CATEGORIES, datasets: [{ data: totals, backgroundColor: COLORS }] }
+    });
+  }
+  showRepeats();
+  showList();
+}
+
+function showCoach(spent) {
+  const budget = Number($("budget").value);
+  if (!budget) {
+    $("left").textContent = "Set a budget";
+    $("advice").textContent = "Spent so far this month: ₹" + spent.toFixed(0);
+    return;
+  }
+  const d = new Date();
+  const day = d.getDate();
+  const days = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  const left = budget - spent;
+  const daily = spent / day;
+  const safe = Math.floor(left / (days - day + 1));
+  $("left").textContent = "₹" + left.toFixed(0);
+
+  if (left <= 0) {
+    $("advice").textContent = "Your budget is used up. Spend only on essentials.";
+  } else if (daily * days > budget) {
+    $("advice").textContent = "At this pace your money runs out around day " +
+      Math.max(day, Math.floor(budget / daily)) + ". Keep it under ₹" + safe + " a day, today included.";
+  } else {
+    $("advice").textContent = "You're on track. You can spend ₹" + safe + " a day, today included.";
+  }
+}
+
+function showRepeats() {
+  const groups = {};
+  expenses.forEach(e => (groups[e.name.toLowerCase()] ||= []).push(e));
+  $("repeats").innerHTML = "";
+  Object.values(groups).forEach(g => {
+    const months = new Set(g.map(e => e.date.slice(0, 7)));
+    const similar = g.every(e => Math.abs(e.amount - g[0].amount) <= g[0].amount * 0.05);
+    if (months.size >= 2 && months.size === g.length && similar) {
+      addRow("repeats", g[0].name + ": about ₹" + g[0].amount + " a month");
+    }
+  });
+  if (!$("repeats").children.length) addRow("repeats", "None found yet. This needs 2 months of data.");
+}
+
+function showList() {
+  const query = $("search").value.toLowerCase();
+  $("list").innerHTML = "";
+  expenses
+    .filter(e => (e.name + " " + e.category).toLowerCase().includes(query))
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .forEach(e => {
+      const select = document.createElement("select");
+      CATEGORIES.forEach(c => select.add(new Option(c, c)));
+      select.value = e.category;
+      select.onchange = () => change(async () => {
+        const key = e.name.toLowerCase();
+        learned[key] = select.value;
+        localStorage.setItem("learned:" + email, JSON.stringify(learned));
+        for (const x of expenses.filter(x => x.name.toLowerCase() === key)) {
+          await api("/expenses/" + x._id, "PATCH", { category: select.value });
+        }
+      });
+      const del = document.createElement("button");
+      del.textContent = "Delete";
+      del.className = "quiet";
+      del.onclick = () => change(() => api("/expenses/" + e._id, "DELETE"));
+      addRow("list", e.date + "  " + e.name + "  ₹" + e.amount, select, del);
+    });
+}
+
+// accepts YYYY-MM-DD, DD-MM-YYYY and DD/MM/YYYY
+function readDate(text) {
+  if (!text) return today();
+  const p = text.split(/[-\/]/);
+  if (p.length !== 3) return null;
+  const [y, m, d] = p[0].length === 4 ? p : [p[2], p[1], p[0]];
+  const date = y + "-" + m.padStart(2, "0") + "-" + d.padStart(2, "0");
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null;
+}
+
+// ---------- buttons ----------
+$("add").onclick = () => {
+  const name = $("name").value.trim();
+  const amount = Number($("amount").value);
+  if (!name || !(amount >= 1)) {
+    alert("Enter who you paid and an amount of at least 1.");
+    return;
+  }
+  change(async () => {
+    await api("/expenses", "POST", { name, amount, date: $("date").value || today(), category: $("category").value });
+    $("name").value = $("amount").value = "";
+  });
+};
+
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  if (!file) return;
+  const rows = (await file.text()).trim().split(/\r?\n/).map(r => r.split(",").map(v => v.trim().replace(/"/g, "")));
+  const head = rows.shift().map(h => h.toLowerCase());
+  const n = head.indexOf("name"), a = head.indexOf("amount"), d = head.indexOf("date");
+  $("file").value = "";
+  if (n < 0 || a < 0) {
+    alert("The first row needs columns called name and amount.");
+    return;
+  }
+  let skipped = 0;
+  await change(async () => {
+    for (const r of rows) {
+      const amount = Number(r[a]);
+      const date = readDate(r[d]);
+      if (r[n] && amount >= 1 && date) {
+        await api("/expenses", "POST", { name: r[n], amount, date, category: findCategory(r[n]) });
+      } else skipped++;
+    }
+  });
+  if (skipped) alert(skipped + " rows were skipped.");
+};
+
+$("clear").onclick = () => {
+  if (!confirm("Delete all your payments?")) return;
+  change(async () => {
+    for (const e of expenses) await api("/expenses/" + e._id, "DELETE");
+  });
+};
+
+$("export").onclick = () => {
+  const rows = expenses.map(e => [e.name.replace(/,/g, " "), e.amount, e.date].join(","));
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([["name,amount,date", ...rows].join("\n")], { type: "text/csv" }));
+  link.download = "my-expenses.csv";
+  link.click();
+};
+
+$("name").oninput = () => $("category").value = findCategory($("name").value);
+$("search").oninput = showList;
+$("budget").oninput = () => { localStorage.setItem("budget:" + email, $("budget").value); show(); };
+
+CATEGORIES.forEach(c => $("category").add(new Option(c, c)));
+$("date").value = today();
+if (token && email) startApp();
+</script>
+</body>
+</html>
